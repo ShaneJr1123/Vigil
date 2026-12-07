@@ -151,19 +151,7 @@ class CameraApp:
             success, frame = self.camera.read()
 
             if success and frame is not None:
-                self.frame = frame
-                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                image = Image.fromarray(rgb)
-
-                # Resize the preview only; save the original frame.
-                image.thumbnail((880, 500))
-                photo = ImageTk.PhotoImage(image)
-
-                self.preview.configure(image=photo, text="")
-                self.preview.image = photo
-
-                if not self.uploading:
-                    self.capture_button.configure(state="normal")
+                self.on_camera_frame(frame)
             else:
                 self.stop_camera()
                 self.status.set(
@@ -171,6 +159,24 @@ class CameraApp:
                 )
 
         self.root.after(30, self.update_preview)
+
+    def on_camera_frame(self, frame):
+        self.display_frame(frame)
+
+    def display_frame(self, frame):
+        self.frame = frame
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        image = Image.fromarray(rgb)
+
+        # Resize the preview only; save the original frame.
+        image.thumbnail((880, 500))
+        photo = ImageTk.PhotoImage(image)
+
+        self.preview.configure(image=photo, text="")
+        self.preview.image = photo
+
+        if not self.uploading:
+            self.capture_button.configure(state="normal")
 
     def capture(self):
         if self.frame is None or self.uploading:
@@ -291,7 +297,6 @@ class PersonDetectionApp(CameraApp):
         self.model = None
         self.busy = False
         self.generation = 0
-        self.last_frame = None
         self.results = Queue()
         self.enabled = tk.BooleanVar(value=False)
         panel = ttk.Frame(root, padding=5)
@@ -300,15 +305,15 @@ class PersonDetectionApp(CameraApp):
                         command=self.reset_detection).pack(side="left")
         self.detection_status = ttk.Label(panel, text="Detection off.")
         self.detection_status.pack(side="left", padx=10)
-        self.detection_image = ttk.Label(panel)
-        self.detection_image.pack(side="right")
         root.after(150, self.poll_detection)
 
     def reset_detection(self):
         self.generation += 1
-        self.last_frame = None
-        self.detection_image.configure(image="")
-        self.detection_image.image = None
+        self.frame = None
+        self.capture_button.configure(state="disabled")
+        if self.camera is not None:
+            self.preview.configure(image="", text="Waiting for a frame")
+            self.preview.image = None
         message = "Waiting for a camera frame." if self.enabled.get() else "Detection off."
         self.detection_status.configure(text=message)
 
@@ -325,38 +330,36 @@ class PersonDetectionApp(CameraApp):
             result = self.model.predict(frame, classes=[0], conf=0.5, imgsz=320,
                                         device="cpu", verbose=False)[0]
             elapsed = 1000 * (perf_counter() - started)
-            small = cv2.resize(result.plot(), (240, max(1, round(240 * frame.shape[0] / frame.shape[1]))))
-            rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
             status = f"Last analyzed frame: {len(result.boxes)} people | {elapsed:.0f} ms"
-            self.results.put((generation, status, rgb))
+            self.results.put((generation, status, result.plot()))
         except Exception as exc:
             self.results.put((generation, f"Detection stopped: {exc}", None))
 
     def poll_detection(self):
         try:
-            generation, status, rgb = self.results.get_nowait()
+            generation, status, annotated = self.results.get_nowait()
         except Empty:
             pass
         else:
             self.busy = False
             if generation == self.generation:
-                if rgb is None:
+                if annotated is None:
                     self.enabled.set(False)
                     self.reset_detection()
                 else:
-                    photo = ImageTk.PhotoImage(Image.fromarray(rgb))
-                    self.detection_image.configure(image=photo)
-                    self.detection_image.image = photo
+                    self.display_frame(annotated)
                 self.detection_status.configure(text=status)
 
-        frame = self.frame
-        if self.enabled.get() and not self.busy and frame is not None and frame is not self.last_frame:
-            self.last_frame = frame
+        self.root.after(30, self.poll_detection)
+
+    def on_camera_frame(self, frame):
+        if not self.enabled.get():
+            self.display_frame(frame)
+        elif not self.busy:
             self.busy = True
             if self.model is None:
                 self.detection_status.configure(text="Loading YOLO model...")
             Thread(target=self.detect, args=(frame.copy(), self.generation), daemon=True).start()
-        self.root.after(150, self.poll_detection)
 
 
 if __name__ == "__main__":

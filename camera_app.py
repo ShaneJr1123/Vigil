@@ -3,7 +3,7 @@ from pathlib import Path
 from queue import Queue, Empty
 from threading import Thread
 from time import perf_counter
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 import os
 import tkinter as tk
 from tkinter import ttk, messagebox
@@ -11,6 +11,20 @@ from tkinter import ttk, messagebox
 import cv2
 import requests
 from PIL import Image, ImageTk
+
+
+def upload_url(value):
+    url = value.strip()
+    parsed = urlparse(url)
+    if (parsed.hostname or "").endswith(".safelinks.protection.outlook.com"):
+        targets = parse_qs(parsed.query).get("url", [])
+        if len(targets) != 1:
+            raise ValueError("Invalid Outlook link")
+        url = targets[0]
+        parsed = urlparse(url)
+    if url and (parsed.scheme != "https" or not parsed.hostname):
+        raise ValueError("Expected an HTTPS webhook URL")
+    return url
 
 
 class CameraApp:
@@ -31,7 +45,7 @@ class CameraApp:
 
         self.camera_number = tk.StringVar(value="0")
         self.webhook = tk.StringVar(
-            value=os.environ.get("DISCORD_WEBHOOK_URL", "")
+            value=os.environ.get("VIGIL_WEBHOOK_URL") or os.environ.get("DISCORD_WEBHOOK_URL", "")
         )
         self.status = tk.StringVar(value="Ready. Start the camera.")
 
@@ -162,13 +176,9 @@ class CameraApp:
         if self.frame is None or self.uploading:
             return
 
-        url = self.webhook.get().strip()
         try:
-            parsed = urlparse(url)
-            valid_url = parsed.scheme == "https" and bool(parsed.hostname)
+            url = upload_url(self.webhook.get())
         except ValueError:
-            valid_url = False
-        if url and not valid_url:
             messagebox.showerror("Webhook", "Enter an HTTPS URL or leave the field empty.")
             return
 
@@ -217,10 +227,16 @@ class CameraApp:
                             "image/jpeg",
                         )
                     },
+                    allow_redirects=False,
                     timeout=(10, 20),
                 )
 
-            if 200 <= response.status_code < 300:
+            content_type = response.headers.get("Content-Type", "").lower()
+            if response.status_code in (401, 403):
+                result = "Upload denied. Check site access and the device webhook. Snapshot saved locally."
+            elif response.is_redirect or (response.ok and "text/html" in content_type):
+                result = "Website returned a redirect or web page. Upload unconfirmed. Snapshot saved locally."
+            elif 200 <= response.status_code < 300:
                 result = "Snapshot delivered."
             elif response.status_code == 429:
                 result = "Webhook rate limit reached. Wait before retrying."

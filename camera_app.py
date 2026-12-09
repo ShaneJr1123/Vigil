@@ -11,6 +11,7 @@ from tkinter import ttk, messagebox
 import cv2
 import requests
 from PIL import Image, ImageTk
+from servo_controller import PanTiltController, choose_target
 
 
 class CameraApp:
@@ -286,10 +287,56 @@ class PersonDetectionApp(CameraApp):
         self.detection_status.pack(side="left", padx=10)
         self.detection_image = ttk.Label(panel)
         self.detection_image.pack(side="right")
+        self.controller = None
+        self.target = None
+        self.tracking = tk.BooleanVar(value=False)
+        self.gain = tk.DoubleVar(value=5.0)
+        tracking_panel = ttk.Frame(root, padding=5)
+        tracking_panel.pack(fill="x", before=self.preview)
+        ttk.Checkbutton(tracking_panel, text="Enable pan/tilt", variable=self.tracking,
+                        command=self.toggle_tracking).pack(side="left")
+        ttk.Label(tracking_panel, text="Sensitivity").pack(side="left", padx=6)
+        ttk.Scale(tracking_panel, from_=1, to=10, variable=self.gain,
+                  orient="horizontal").pack(side="left")
+        self.tracking_status = ttk.Label(tracking_panel, text="Motors off")
+        self.tracking_status.pack(side="left", padx=8)
         root.after(150, self.poll_detection)
+
+    def toggle_tracking(self):
+        if not self.tracking.get():
+            self.disable_tracking()
+            return
+        if self.camera is None or not self.enabled.get():
+            self.disable_tracking("Start camera and enable detection first")
+            return
+        try:
+            self.controller = PanTiltController.from_env()
+            self.target = None
+            self.generation += 1
+            self.tracking_status.configure(text="Tracking enabled")
+        except Exception as exc:
+            self.disable_tracking(f"Motor error: {exc}")
+
+    def disable_tracking(self, message="Motors off"):
+        self.tracking.set(False)
+        self.target = None
+        if self.controller is not None:
+            controller, self.controller = self.controller, None
+            try:
+                controller.close()
+            except Exception as exc:
+                message = f"Motor shutdown error: {exc}"
+        self.tracking_status.configure(text=message)
+
+    def close(self):
+        self.disable_tracking()
+        super().close()
 
     def reset_detection(self):
         self.generation += 1
+        self.target = None
+        if not self.enabled.get() or self.camera is None:
+            self.disable_tracking()
         self.last_frame = None
         self.detection_image.configure(image="")
         self.detection_image.image = None
@@ -312,13 +359,17 @@ class PersonDetectionApp(CameraApp):
             small = cv2.resize(result.plot(), (240, max(1, round(240 * frame.shape[0] / frame.shape[1]))))
             rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
             status = f"Last analyzed frame: {len(result.boxes)} people | {elapsed:.0f} ms"
-            self.results.put((generation, status, rgb))
+            height, width = frame.shape[:2]
+            boxes = [(float(x1) / width, float(y1) / height,
+                      float(x2) / width, float(y2) / height)
+                     for x1, y1, x2, y2 in result.boxes.xyxy.cpu().tolist()]
+            self.results.put((generation, status, rgb, boxes))
         except Exception as exc:
-            self.results.put((generation, f"Detection stopped: {exc}", None))
+            self.results.put((generation, f"Detection stopped: {exc}", None, []))
 
     def poll_detection(self):
         try:
-            generation, status, rgb = self.results.get_nowait()
+            generation, status, rgb, boxes = self.results.get_nowait()
         except Empty:
             pass
         else:
@@ -331,6 +382,14 @@ class PersonDetectionApp(CameraApp):
                     photo = ImageTk.PhotoImage(Image.fromarray(rgb))
                     self.detection_image.configure(image=photo)
                     self.detection_image.image = photo
+                    if self.controller is not None and self.tracking.get():
+                        self.target = choose_target(boxes, self.target)
+                        try:
+                            pan, tilt = self.controller.update(self.target, self.gain.get())
+                            label = 'Tracking' if self.target is not None else 'No target; holding'
+                            self.tracking_status.configure(text=f'{label} | Pan {pan:.0f}° Tilt {tilt:.0f}°')
+                        except Exception as exc:
+                            self.disable_tracking(f'Motor error: {exc}')
                 self.detection_status.configure(text=status)
 
         frame = self.frame
